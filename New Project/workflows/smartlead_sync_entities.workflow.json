@@ -1,0 +1,232 @@
+{
+  "name": "smartlead_sync_entities",
+  "nodes": [
+    {
+      "id": "0a65b2e6-0a40-4b4e-a28e-4db8de9d14fb",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "15 */6 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "2ea99631-c67d-4bc9-a65d-4cc5a931c60e",
+      "name": "Load Smartlead Sources",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select\n  id as source_account_id,\n  source_key,\n  source_name,\n  credential_key,\n  metadata\nfrom core.smartlead_sources\nwhere is_active = true\norder by source_name;",
+        "options": {}
+      }
+    },
+    {
+      "id": "f59f4229-24ba-4dd6-b5b9-3f03e417dbf1",
+      "name": "Resolve Smartlead API Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const resolved = [];\n\nfor (const item of items) {\n  const credentialKey = item.json.credential_key;\n\n  if (!credentialKey) {\n    continue;\n  }\n\n  const apiKey = $env[credentialKey];\n  if (!apiKey || apiKey === 'xxxx') {\n    continue;\n  }\n\n  resolved.push({\n    json: {\n      ...item.json,\n      resolved_api_key: apiKey\n    }\n  });\n}\n\nif (resolved.length === 0) {\n  throw new Error('No Smartlead sources with valid API keys found in $env');\n}\n\nreturn resolved;"
+      }
+    },
+    {
+      "id": "86da4f11-4981-47b4-b4f6-88646d88667c",
+      "name": "Build Smartlead Entity Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        300
+      ],
+      "parameters": {
+        "jsCode": "function defaultEndpoints() {\n  return [\n    {\n      resource_type: 'sender_email_accounts_snapshot',\n      method: 'GET',\n      url: 'https://server.smartlead.ai/api/v1/email-accounts/',\n      array_path: 'root',\n      id_path: 'id',\n      sender_email_account_id_path: 'id',\n      sender_email_account_path: 'from_email'\n    }\n  ];\n}\n\nreturn items.flatMap((item) => {\n  const metadata = item.json.metadata ?? {};\n  const configured = Array.isArray(metadata.entity_endpoints) && metadata.entity_endpoints.length > 0\n    ? metadata.entity_endpoints\n    : defaultEndpoints();\n\n  return configured\n    .filter((endpoint) => endpoint && endpoint.url && endpoint.resource_type)\n    .map((endpoint) => ({\n      json: {\n        ...item.json,\n        endpoint: {\n          method: String(endpoint.method ?? 'GET').toUpperCase(),\n          url: endpoint.url,\n          resource_type: endpoint.resource_type,\n          array_path: endpoint.array_path ?? 'root',\n          id_path: endpoint.id_path ?? 'id',\n          sender_email_account_id_path: endpoint.sender_email_account_id_path ?? endpoint.id_path ?? 'id',\n          sender_email_account_path: endpoint.sender_email_account_path ?? 'from_email'\n        },\n        fetched_at: new Date().toISOString()\n      }\n    }));\n});"
+      }
+    },
+    {
+      "id": "2df6ca0e-f9bb-4e45-bcc8-12be8f6da2ea",
+      "name": "Fetch Smartlead Entity Endpoint",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        460
+      ],
+      "parameters": {
+        "url": "={{ $json.endpoint.url }}",
+        "method": "={{ $json.endpoint.method || 'GET' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "api_key",
+              "value": "={{ $json.resolved_api_key }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "3fd986e9-6d47-4f88-b58b-6689ec8bece4",
+      "name": "Merge Smartlead Job + Response",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.1,
+      "position": [
+        1420,
+        300
+      ],
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      }
+    },
+    {
+      "id": "62e0de6f-cf9f-48ec-8956-0b54fd27fc2d",
+      "name": "Normalize Smartlead Entities",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1660,
+        300
+      ],
+      "parameters": {
+        "jsCode": "function getPath(obj, path) {\n  if (!path || path === 'root') return obj;\n  const segments = String(path).split('.').filter(Boolean);\n  let current = obj;\n\n  for (const segment of segments) {\n    if (current == null || typeof current !== 'object') return undefined;\n    current = current[segment];\n  }\n\n  return current;\n}\n\nfunction toArray(body, arrayPath) {\n  if (arrayPath === 'root') {\n    return Array.isArray(body) ? body : [];\n  }\n\n  const direct = getPath(body, arrayPath);\n  if (Array.isArray(direct)) return direct;\n\n  if (Array.isArray(body?.items)) return body.items;\n  if (Array.isArray(body?.data)) return body.data;\n  if (Array.isArray(body?.results)) return body.results;\n\n  return [];\n}\n\nconst output = [];\n\nfor (const item of items) {\n  const endpoint = item.json.endpoint ?? {};\n  const body = item.json.body ?? item.json;\n  const rows = toArray(body, endpoint.array_path ?? 'root');\n\n  for (const row of rows) {\n    const resourceIdRaw = getPath(row, endpoint.id_path ?? 'id');\n    const senderIdRaw = getPath(row, endpoint.sender_email_account_id_path ?? endpoint.id_path ?? 'id');\n    const senderEmailRaw = getPath(row, endpoint.sender_email_account_path ?? 'from_email')\n      ?? getPath(row, 'email')\n      ?? getPath(row, 'sender_email_account')\n      ?? getPath(row, 'username');\n\n    output.push({\n      json: {\n        source_account_id: item.json.source_account_id,\n        resource_type: endpoint.resource_type,\n        resource_id: resourceIdRaw != null ? String(resourceIdRaw) : null,\n        sender_email_account_id: senderIdRaw != null ? String(senderIdRaw) : null,\n        sender_email_account: senderEmailRaw != null ? String(senderEmailRaw) : null,\n        fetched_at: item.json.fetched_at,\n        payload: row,\n        payload_hash: null\n      }\n    });\n  }\n}\n\nreturn output;"
+      }
+    },
+    {
+      "id": "e08ce74d-f996-4adf-bef0-2d2bb1764de8",
+      "name": "Insert Smartlead Entities",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1900,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into raw.smartlead_entities (\n  source_account_id,\n  resource_type,\n  resource_id,\n  sender_email_account_id,\n  sender_email_account,\n  fetched_at,\n  payload,\n  payload_hash\n)\nvalues (\n  '{{ $json.source_account_id }}',\n  '{{ String($json.resource_type).replace(/'/g, \"''\") }}',\n  {{ $json.resource_id ? \"'\" + String($json.resource_id).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  {{ $json.sender_email_account_id ? \"'\" + String($json.sender_email_account_id).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  {{ $json.sender_email_account ? \"'\" + String($json.sender_email_account).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  '{{ $json.fetched_at }}',\n  '{{ JSON.stringify($json.payload).replace(/'/g, \"''\") }}'::jsonb,\n  {{ $json.payload_hash ? \"'\" + String($json.payload_hash).replace(/'/g, \"''\") + \"'\" : 'null' }}\n)\non conflict do nothing;",
+        "options": {
+          "queryBatching": "independently"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Load Smartlead Sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Smartlead Sources": {
+      "main": [
+        [
+          {
+            "node": "Resolve Smartlead API Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Smartlead API Key": {
+      "main": [
+        [
+          {
+            "node": "Build Smartlead Entity Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Smartlead Entity Jobs": {
+      "main": [
+        [
+          {
+            "node": "Merge Smartlead Job + Response",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Smartlead Entity Endpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Smartlead Entity Endpoint": {
+      "main": [
+        [
+          {
+            "node": "Merge Smartlead Job + Response",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Smartlead Job + Response": {
+      "main": [
+        [
+          {
+            "node": "Normalize Smartlead Entities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Smartlead Entities": {
+      "main": [
+        [
+          {
+            "node": "Insert Smartlead Entities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "active": false,
+  "tags": []
+}

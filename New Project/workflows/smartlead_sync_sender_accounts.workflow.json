@@ -1,0 +1,137 @@
+{
+  "name": "smartlead_sync_sender_accounts",
+  "nodes": [
+    {
+      "id": "2a8f4f6a-6f84-4c5e-9a80-0db8681e1f01",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 */6 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "b5c0e8e8-0b20-4567-a2fd-5a79070f8d20",
+      "name": "Load Smartlead Sources",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [480, 300],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select\n  id as source_account_id,\n  source_key,\n  source_name,\n  credential_key,\n  metadata\nfrom core.smartlead_sources\nwhere is_active = true\norder by source_name;",
+        "options": {}
+      }
+    },
+    {
+      "id": "8b0cf6d0-56c9-4ca9-8b13-84562d1bd634",
+      "name": "Resolve Smartlead API Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 300],
+      "parameters": {
+        "jsCode": "return items.map((item) => {\n  const credentialKey = item.json.credential_key;\n  const apiKey = $env[credentialKey];\n\n  if (!credentialKey) {\n    throw new Error(`Missing credential_key for source ${item.json.source_key}`);\n  }\n\n  if (!apiKey) {\n    throw new Error(`Missing environment variable for Smartlead source ${item.json.source_key}: ${credentialKey}`);\n  }\n\n  return {\n    json: {\n      ...item.json,\n      resolved_api_key: apiKey,\n      fetched_at: new Date().toISOString()\n    }\n  };\n});"
+      }
+    },
+    {
+      "id": "b2da8a4d-3b49-477e-bcb7-0c47f1884f31",
+      "name": "Fetch Smartlead Email Accounts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [960, 460],
+      "parameters": {
+        "url": "https://server.smartlead.ai/api/v1/email-accounts/",
+        "method": "GET",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "api_key",
+              "value": "={{ $json.resolved_api_key }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "3d6abbb8-444f-4a93-8848-99e591f1df75",
+      "name": "Merge Smartlead Source + Response",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.1,
+      "position": [1200, 300],
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      }
+    },
+    {
+      "id": "24d1ab25-65f6-4b6b-b94f-6f8c6f81a48c",
+      "name": "Normalize Smartlead Sender Accounts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1440, 300],
+      "parameters": {
+        "jsCode": "function toArray(body) {\n  if (Array.isArray(body)) return body;\n  if (Array.isArray(body?.data)) return body.data;\n  if (Array.isArray(body?.items)) return body.items;\n  if (Array.isArray(body?.results)) return body.results;\n  if (Array.isArray(body?.email_accounts)) return body.email_accounts;\n  if (Array.isArray(body?.accounts)) return body.accounts;\n  return [];\n}\n\nconst out = [];\n\nfor (const item of items) {\n  const body = item.json.body ?? item.json;\n  const accounts = toArray(body);\n\n  for (const account of accounts) {\n    const senderId = String(account.id ?? account.account_id ?? account.email_account_id ?? account.sender_email_account_id ?? '');\n    const senderEmail = account.from_email ?? account.email ?? account.email_account ?? account.sender_email ?? account.sender_email_account ?? account.username ?? '';\n\n    if (!senderId || !senderEmail) continue;\n\n    out.push({\n      json: {\n        source_account_id: item.json.source_account_id,\n        source_key: item.json.source_key,\n        source_name: item.json.source_name,\n        sender_email_account_id: senderId,\n        sender_email_account: senderEmail,\n        status: account.status ?? account.warmup_status ?? null,\n        fetched_at: item.json.fetched_at,\n        payload: account\n      }\n    });\n  }\n}\n\nreturn out;"
+      }
+    },
+    {
+      "id": "deaa0b45-73db-45ce-b76c-bb8e32d6dca1",
+      "name": "Insert Smartlead Sender Accounts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [1680, 300],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into raw.smartlead_sender_email_accounts (\n  source_account_id,\n  sender_email_account_id,\n  sender_email_account,\n  status,\n  fetched_at,\n  payload\n)\nvalues (\n  '{{ $json.source_account_id }}',\n  '{{ String($json.sender_email_account_id).replace(/'/g, \"''\") }}',\n  '{{ String($json.sender_email_account).replace(/'/g, \"''\") }}',\n  {{ $json.status ? \"'\" + String($json.status).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  '{{ $json.fetched_at }}',\n  '{{ JSON.stringify($json.payload).replace(/'/g, \"''\") }}'::jsonb\n)\non conflict (source_account_id, sender_email_account_id, fetched_at) do nothing;",
+        "options": {
+          "queryBatching": "independently"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [[{ "node": "Load Smartlead Sources", "type": "main", "index": 0 }]]
+    },
+    "Load Smartlead Sources": {
+      "main": [[{ "node": "Resolve Smartlead API Key", "type": "main", "index": 0 }]]
+    },
+    "Resolve Smartlead API Key": {
+      "main": [[
+        { "node": "Merge Smartlead Source + Response", "type": "main", "index": 0 },
+        { "node": "Fetch Smartlead Email Accounts", "type": "main", "index": 0 }
+      ]]
+    },
+    "Fetch Smartlead Email Accounts": {
+      "main": [[{ "node": "Merge Smartlead Source + Response", "type": "main", "index": 1 }]]
+    },
+    "Merge Smartlead Source + Response": {
+      "main": [[{ "node": "Normalize Smartlead Sender Accounts", "type": "main", "index": 0 }]]
+    },
+    "Normalize Smartlead Sender Accounts": {
+      "main": [[{ "node": "Insert Smartlead Sender Accounts", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "active": false,
+  "tags": []
+}

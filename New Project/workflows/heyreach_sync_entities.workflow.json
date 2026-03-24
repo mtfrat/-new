@@ -1,0 +1,239 @@
+{
+  "name": "heyreach_sync_entities",
+  "nodes": [
+    {
+      "id": "44f27239-76ef-4480-8619-ad53fd6fef96",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "45 */6 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "5ec97d78-9524-4438-8d10-860d62d2fb45",
+      "name": "Load Heyreach Sources",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select\n  id as source_account_id,\n  source_key,\n  source_name,\n  credential_key,\n  metadata\nfrom core.heyreach_sources\nwhere is_active = true\norder by source_name;",
+        "options": {}
+      }
+    },
+    {
+      "id": "8f3734e4-f9fa-4456-be22-8dce3d0b0a63",
+      "name": "Resolve Heyreach API Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const resolved = [];\n\nfor (const item of items) {\n  const credentialKey = item.json.credential_key;\n  if (!credentialKey) {\n    continue;\n  }\n\n  const apiKey = $env[credentialKey];\n  if (!apiKey || apiKey === 'xxxx') {\n    continue;\n  }\n\n  const metadata = item.json.metadata ?? {};\n\n  resolved.push({\n    json: {\n      ...item.json,\n      resolved_api_key: apiKey,\n      workspace_id: metadata.workspace_id ?? metadata.workspaceId ?? item.json.source_key,\n      workspace_name: metadata.workspace_name ?? metadata.workspaceName ?? item.json.source_name\n    }\n  });\n}\n\nif (resolved.length === 0) {\n  throw new Error('No Heyreach sources with valid API keys found in $env');\n}\n\nreturn resolved;"
+      }
+    },
+    {
+      "id": "0a7c774a-f0cf-4681-bfca-1c2e5a27f791",
+      "name": "Build Heyreach Entity Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        300
+      ],
+      "parameters": {
+        "jsCode": "function defaultEndpoints() {\n  return [\n    {\n      resource_type: 'linkedin_accounts_snapshot',\n      method: 'POST',\n      url: 'https://api.heyreach.io/api/public/li_account/GetAll',\n      body: {\n        offset: 0,\n        limit: 1000,\n        keyword: ''\n      },\n      array_path: 'items',\n      id_path: 'id',\n      linkedin_sender_account_id_path: 'id',\n      linkedin_sender_account_name_path: 'fullName'\n    }\n  ];\n}\n\nreturn items.flatMap((item) => {\n  const metadata = item.json.metadata ?? {};\n  const configured = Array.isArray(metadata.entity_endpoints) && metadata.entity_endpoints.length > 0\n    ? metadata.entity_endpoints\n    : defaultEndpoints();\n\n  return configured\n    .filter((endpoint) => endpoint && endpoint.url && endpoint.resource_type)\n    .map((endpoint) => ({\n      json: {\n        ...item.json,\n        endpoint: {\n          method: String(endpoint.method ?? 'POST').toUpperCase(),\n          url: endpoint.url,\n          resource_type: endpoint.resource_type,\n          body: endpoint.body ?? { offset: 0, limit: 1000, keyword: '' },\n          array_path: endpoint.array_path ?? 'items',\n          id_path: endpoint.id_path ?? 'id',\n          linkedin_sender_account_id_path: endpoint.linkedin_sender_account_id_path ?? endpoint.id_path ?? 'id',\n          linkedin_sender_account_name_path: endpoint.linkedin_sender_account_name_path ?? 'fullName'\n        },\n        fetched_at: new Date().toISOString()\n      }\n    }));\n});"
+      }
+    },
+    {
+      "id": "e0f8fc5e-4686-4ede-854f-5da800d2f8a6",
+      "name": "Fetch Heyreach Entity Endpoint",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        460
+      ],
+      "parameters": {
+        "url": "={{ $json.endpoint.url }}",
+        "method": "={{ $json.endpoint.method || 'POST' }}",
+        "sendBody": true,
+        "sendHeaders": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.endpoint.body ? $json.endpoint.body : { \"offset\": 0, \"limit\": 1000, \"keyword\": \"\" } }}",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $json.resolved_api_key }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "0eb8b06d-3877-4cc3-9804-2a300813fd2f",
+      "name": "Merge Heyreach Job + Response",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.1,
+      "position": [
+        1420,
+        300
+      ],
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      }
+    },
+    {
+      "id": "f86b6e9f-f488-4cae-b6b8-f265f4124a0f",
+      "name": "Normalize Heyreach Entities",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1660,
+        300
+      ],
+      "parameters": {
+        "jsCode": "function getPath(obj, path) {\n  if (!path || path === 'root') return obj;\n  const segments = String(path).split('.').filter(Boolean);\n  let current = obj;\n\n  for (const segment of segments) {\n    if (current == null || typeof current !== 'object') return undefined;\n    current = current[segment];\n  }\n\n  return current;\n}\n\nfunction toArray(body, arrayPath) {\n  if (arrayPath === 'root') {\n    return Array.isArray(body) ? body : [];\n  }\n\n  const direct = getPath(body, arrayPath);\n  if (Array.isArray(direct)) return direct;\n\n  if (Array.isArray(body?.items)) return body.items;\n  if (Array.isArray(body?.data)) return body.data;\n  if (Array.isArray(body?.results)) return body.results;\n\n  return [];\n}\n\nfunction buildSenderName(record, endpoint) {\n  const configured = endpoint.linkedin_sender_account_name_path\n    ? getPath(record, endpoint.linkedin_sender_account_name_path)\n    : undefined;\n\n  if (configured) return String(configured);\n\n  const fullName = [record.firstName, record.lastName]\n    .filter(Boolean)\n    .join(' ')\n    .trim();\n  if (fullName) return fullName;\n\n  return String(record.emailAddress ?? record.email ?? record.profileUrl ?? record.id ?? 'unknown_sender');\n}\n\nconst output = [];\n\nfor (const item of items) {\n  const endpoint = item.json.endpoint ?? {};\n  const body = item.json.body ?? item.json;\n  const rows = toArray(body, endpoint.array_path ?? 'items');\n\n  for (const row of rows) {\n    const resourceIdRaw = getPath(row, endpoint.id_path ?? 'id');\n    const linkedinSenderIdRaw = getPath(row, endpoint.linkedin_sender_account_id_path ?? endpoint.id_path ?? 'id');\n\n    output.push({\n      json: {\n        source_account_id: item.json.source_account_id,\n        resource_type: endpoint.resource_type,\n        resource_id: resourceIdRaw != null ? String(resourceIdRaw) : null,\n        workspace_id: item.json.workspace_id != null ? String(item.json.workspace_id) : null,\n        workspace_name: item.json.workspace_name != null ? String(item.json.workspace_name) : null,\n        linkedin_sender_account_id: linkedinSenderIdRaw != null ? String(linkedinSenderIdRaw) : null,\n        linkedin_sender_account: buildSenderName(row, endpoint),\n        fetched_at: item.json.fetched_at,\n        payload: row,\n        payload_hash: null\n      }\n    });\n  }\n}\n\nreturn output;"
+      }
+    },
+    {
+      "id": "10d49d99-9f4c-47bc-a83c-0f73599d9a44",
+      "name": "Insert Heyreach Entities",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1900,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into raw.heyreach_entities (\n  source_account_id,\n  resource_type,\n  resource_id,\n  workspace_id,\n  workspace_name,\n  linkedin_sender_account_id,\n  linkedin_sender_account,\n  fetched_at,\n  payload,\n  payload_hash\n)\nvalues (\n  '{{ $json.source_account_id }}',\n  '{{ String($json.resource_type).replace(/'/g, \"''\") }}',\n  {{ $json.resource_id ? \"'\" + String($json.resource_id).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  {{ $json.workspace_id ? \"'\" + String($json.workspace_id).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  {{ $json.workspace_name ? \"'\" + String($json.workspace_name).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  {{ $json.linkedin_sender_account_id ? \"'\" + String($json.linkedin_sender_account_id).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  {{ $json.linkedin_sender_account ? \"'\" + String($json.linkedin_sender_account).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  '{{ $json.fetched_at }}',\n  '{{ JSON.stringify($json.payload).replace(/'/g, \"''\") }}'::jsonb,\n  {{ $json.payload_hash ? \"'\" + String($json.payload_hash).replace(/'/g, \"''\") + \"'\" : 'null' }}\n)\non conflict do nothing;",
+        "options": {
+          "queryBatching": "independently"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Load Heyreach Sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Heyreach Sources": {
+      "main": [
+        [
+          {
+            "node": "Resolve Heyreach API Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Heyreach API Key": {
+      "main": [
+        [
+          {
+            "node": "Build Heyreach Entity Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Heyreach Entity Jobs": {
+      "main": [
+        [
+          {
+            "node": "Merge Heyreach Job + Response",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Heyreach Entity Endpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Heyreach Entity Endpoint": {
+      "main": [
+        [
+          {
+            "node": "Merge Heyreach Job + Response",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Heyreach Job + Response": {
+      "main": [
+        [
+          {
+            "node": "Normalize Heyreach Entities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Heyreach Entities": {
+      "main": [
+        [
+          {
+            "node": "Insert Heyreach Entities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "active": false,
+  "tags": []
+}

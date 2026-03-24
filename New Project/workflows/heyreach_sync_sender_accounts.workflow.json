@@ -1,0 +1,172 @@
+{
+  "name": "heyreach_sync_sender_accounts",
+  "nodes": [
+    {
+      "id": "4ec6ac15-ecfe-481d-a6d7-2a86bf8f864f",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 */6 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "160f6b14-5cd4-4f74-8cf3-894ab001104a",
+      "name": "Load Heyreach Sources",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [460, 300],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select\n  id as source_account_id,\n  source_key,\n  source_name,\n  credential_key,\n  metadata\nfrom core.heyreach_sources\nwhere is_active = true\norder by source_name;",
+        "options": {}
+      }
+    },
+    {
+      "id": "b4951927-a08a-4d84-b9b9-e089b0d8f4ca",
+      "name": "Resolve Heyreach API Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 300],
+      "parameters": {
+        "jsCode": "return items.map((item) => {\n  const credentialKey = item.json.credential_key;\n  const apiKey = $env[credentialKey];\n  const metadata = item.json.metadata ?? {};\n\n  if (!credentialKey) {\n    throw new Error(`Missing credential_key for source ${item.json.source_key}`);\n  }\n\n  if (!apiKey) {\n    throw new Error(`Missing environment variable for Heyreach source ${item.json.source_key}: ${credentialKey}`);\n  }\n\n  return {\n    json: {\n      ...item.json,\n      resolved_api_key: apiKey,\n      workspace_id: metadata.workspace_id ?? metadata.workspaceId ?? item.json.source_key,\n      workspace_name: metadata.workspace_name ?? metadata.workspaceName ?? item.json.source_name,\n      fetched_at: new Date().toISOString()\n    }\n  };\n});"
+      }
+    },
+    {
+      "id": "4ffab527-450f-4b72-bd0f-9524f9f7fcba",
+      "name": "Prepare Workspace Snapshot",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 160],
+      "parameters": {
+        "jsCode": "return items.map((item) => ({\n  json: {\n    source_account_id: item.json.source_account_id,\n    workspace_id: item.json.workspace_id,\n    workspace_name: item.json.workspace_name,\n    fetched_at: item.json.fetched_at,\n    payload: {\n      source_key: item.json.source_key,\n      source_name: item.json.source_name,\n      metadata: item.json.metadata ?? {}\n    }\n  }\n}));"
+      }
+    },
+    {
+      "id": "bfdf39fe-a34b-4d33-a4c4-e67da2f2f7b7",
+      "name": "Insert Heyreach Workspaces",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [1220, 160],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into raw.heyreach_workspaces (\n  source_account_id,\n  workspace_id,\n  workspace_name,\n  fetched_at,\n  payload\n)\nvalues (\n  '{{ $json.source_account_id }}',\n  '{{ String($json.workspace_id).replace(/'/g, \"''\") }}',\n  '{{ String($json.workspace_name).replace(/'/g, \"''\") }}',\n  '{{ $json.fetched_at }}',\n  '{{ JSON.stringify($json.payload).replace(/'/g, \"''\") }}'::jsonb\n)\non conflict (source_account_id, workspace_id, fetched_at) do nothing;",
+        "options": {
+          "queryBatching": "independently"
+        }
+      }
+    },
+    {
+      "id": "d56ca7a5-a5f4-4f8a-a542-4d153baf48bb",
+      "name": "Fetch Heyreach LinkedIn Accounts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [960, 460],
+      "parameters": {
+        "url": "https://api.heyreach.io/api/public/li_account/GetAll",
+        "method": "POST",
+        "sendBody": true,
+        "sendHeaders": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"offset\": 0,\n  \"limit\": 1000,\n  \"keyword\": \"\"\n}",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $json.resolved_api_key }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "24a41826-fda0-4da9-92d9-a5fd63a02cf4",
+      "name": "Merge Heyreach Source + Response",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.1,
+      "position": [1200, 300],
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      }
+    },
+    {
+      "id": "c1820db0-9b87-4dcc-8fbe-6297fd3c94d4",
+      "name": "Normalize Heyreach LinkedIn Accounts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1440, 300],
+      "parameters": {
+        "jsCode": "const output = [];\n\nfor (const item of items) {\n  const accounts = item.json.body?.items ?? [];\n\n  for (const account of accounts) {\n    const fullName = [account.firstName, account.lastName]\n      .filter(Boolean)\n      .join(' ')\n      .trim();\n\n    const linkedinName = fullName || account.emailAddress || account.profileUrl || String(account.id);\n\n    output.push({\n      json: {\n        source_account_id: item.json.source_account_id,\n        workspace_id: item.json.workspace_id,\n        workspace_name: item.json.workspace_name,\n        linkedin_sender_account_id: String(account.id),\n        linkedin_sender_account: linkedinName,\n        fetched_at: item.json.fetched_at,\n        payload: account\n      }\n    });\n  }\n}\n\nreturn output;"
+      }
+    },
+    {
+      "id": "3aa4dbd5-39fe-4771-8cb7-4f2b248606b6",
+      "name": "Insert Heyreach LinkedIn Accounts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [1680, 300],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into raw.heyreach_linkedin_sender_accounts (\n  source_account_id,\n  workspace_id,\n  workspace_name,\n  linkedin_sender_account_id,\n  linkedin_sender_account,\n  fetched_at,\n  payload\n)\nvalues (\n  '{{ $json.source_account_id }}',\n  {{ $json.workspace_id ? \"'\" + String($json.workspace_id).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  {{ $json.workspace_name ? \"'\" + String($json.workspace_name).replace(/'/g, \"''\") + \"'\" : 'null' }},\n  '{{ String($json.linkedin_sender_account_id).replace(/'/g, \"''\") }}',\n  '{{ String($json.linkedin_sender_account).replace(/'/g, \"''\") }}',\n  '{{ $json.fetched_at }}',\n  '{{ JSON.stringify($json.payload).replace(/'/g, \"''\") }}'::jsonb\n)\non conflict (source_account_id, linkedin_sender_account_id, fetched_at) do nothing;",
+        "options": {
+          "queryBatching": "independently"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [[{ "node": "Load Heyreach Sources", "type": "main", "index": 0 }]]
+    },
+    "Load Heyreach Sources": {
+      "main": [[{ "node": "Resolve Heyreach API Key", "type": "main", "index": 0 }]]
+    },
+    "Resolve Heyreach API Key": {
+      "main": [[
+        { "node": "Prepare Workspace Snapshot", "type": "main", "index": 0 },
+        { "node": "Merge Heyreach Source + Response", "type": "main", "index": 0 },
+        { "node": "Fetch Heyreach LinkedIn Accounts", "type": "main", "index": 0 }
+      ]]
+    },
+    "Prepare Workspace Snapshot": {
+      "main": [[{ "node": "Insert Heyreach Workspaces", "type": "main", "index": 0 }]]
+    },
+    "Fetch Heyreach LinkedIn Accounts": {
+      "main": [[{ "node": "Merge Heyreach Source + Response", "type": "main", "index": 1 }]]
+    },
+    "Merge Heyreach Source + Response": {
+      "main": [[{ "node": "Normalize Heyreach LinkedIn Accounts", "type": "main", "index": 0 }]]
+    },
+    "Normalize Heyreach LinkedIn Accounts": {
+      "main": [[{ "node": "Insert Heyreach LinkedIn Accounts", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "active": false,
+  "tags": []
+}
